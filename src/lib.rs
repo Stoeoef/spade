@@ -51,7 +51,7 @@ pub use crate::delaunay_core::math::{
 };
 
 pub use delaunay_core::{
-    AngleLimit, HierarchyHintGenerator, HierarchyHintGeneratorWithBranchFactor, HintGenerator,
+    AngleLimit, BulkLoadScratch, HierarchyHintGenerator, HierarchyHintGeneratorWithBranchFactor, HintGenerator,
     LastUsedVertexHintGenerator, RefinementParameters, RefinementResult,
 };
 

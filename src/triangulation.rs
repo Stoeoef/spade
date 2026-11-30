@@ -179,6 +179,43 @@ pub trait Triangulation: Default {
         Ok(Self::from_parts(dcel, hint_generator, 0))
     }
 
+    /// Replaces the contents of this triangulation with a bulk load of `elements`, keeping
+    /// the allocations of a previous load.
+    ///
+    /// The result is the triangulation [bulk_load](Triangulation::bulk_load) builds from the
+    /// same elements, but its vertex, edge and face storage is this triangulation's, the
+    /// sweep's lookup tables are kept in `scratch`, and `elements` is left empty with its
+    /// capacity. A triangulation that is rebuilt over and over (for example once per video
+    /// frame) then allocates nothing once its storage has grown to the largest input.
+    ///
+    /// Returns an [InsertionError] if any input coordinate is invalid; the triangulation is
+    /// then left unchanged.
+    ///
+    /// # Example
+    /// ```
+    /// # fn main() -> Result<(), spade::InsertionError> {
+    /// use spade::{BulkLoadScratch, DelaunayTriangulation, Point2, Triangulation};
+    ///
+    /// let mut triangulation = DelaunayTriangulation::<Point2<f64>>::new();
+    /// let mut scratch = BulkLoadScratch::default();
+    /// let mut points = Vec::new();
+    /// for frame in 0..3 {
+    ///     let shift = frame as f64 * 0.5;
+    ///     points.extend([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| Point2::new(x + shift, y)));
+    ///     triangulation.bulk_load_into(&mut points, &mut scratch)?;
+    ///     assert_eq!(triangulation.num_vertices(), 4);
+    ///     assert!(points.is_empty());
+    /// }
+    /// # Ok(()) }
+    /// ```
+    fn bulk_load_into(
+        &mut self,
+        elements: &mut Vec<Self::Vertex>,
+        scratch: &mut crate::BulkLoadScratch,
+    ) -> Result<(), InsertionError> {
+        crate::delaunay_core::bulk_load_into(self, elements, scratch)
+    }
+
     /// Converts a fixed vertex handle to a reference vertex handle.
     ///
     /// *See also the [handles](crate::handles) module for more information.*

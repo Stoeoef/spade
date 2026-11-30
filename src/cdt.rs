@@ -671,7 +671,7 @@ where
             &mut conflict_edges
                 .into_iter()
                 .map(|edge| edge.as_undirected())
-                .collect(),
+                .collect::<Vec<_>>(),
             |_| false,
         );
 
