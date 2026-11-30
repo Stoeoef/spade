@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## Unreleased
+
+### Fixed
+ - `clear()` left the outer face adjacent to an edge it had just removed: with fewer than two
+   vertices inserted afterwards, `convex_hull()` indexed the empty edge list and panicked.
+
+### Added
+ - `Triangulation::bulk_load_into` and `BulkLoadScratch`: bulk-loads into an existing
+   triangulation, keeping its vertex, edge and face storage, the element vector's capacity and
+   the sweep's hull tables. The result equals `bulk_load` on the same elements. A triangulation
+   rebuilt over and over (once per video frame, say) then allocates nothing once warm.
+
+### Changed
+ - Fewer allocations: vertex removal, edge legalization, `fix_convexity` and the bulk load's
+   legalization buffer keep their small per-call lists inline (`SmallVec`) instead of in heap
+   `Vec`s, and the bulk load reserves its hull tables once instead of growing them. The output
+   is unchanged.
+ - `bulk_load` no longer runs `hull_sanity_check` on the seed hull in release builds; like its
+   other call sites, it now runs only in tests and fuzzing.
+
 ## [2.15.1] - 2026-03-24
 
 ### Fixed

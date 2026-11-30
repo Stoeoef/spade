@@ -4,8 +4,8 @@ use core::panic;
 use crate::delaunay_core::math;
 use crate::delaunay_core::triangulation_ext::VertexToInsert;
 use crate::{
-    ConstrainedDelaunayTriangulation, HasPosition, HintGenerator, InsertionError,
-    LastUsedVertexHintGenerator, Point2, Triangulation, TriangulationExt,
+    ConstrainedDelaunayTriangulation, DelaunayTriangulation, HasPosition, HintGenerator,
+    InsertionError, LastUsedVertexHintGenerator, Point2, Triangulation, TriangulationExt,
 };
 use core::cmp::{Ordering, Reverse};
 
@@ -16,9 +16,9 @@ use std::collections::HashSet;
 
 use num_traits::Zero;
 
-use super::{
-    dcel_operations, FixedDirectedEdgeHandle, FixedUndirectedEdgeHandle, FixedVertexHandle,
-};
+use super::dcel_operations::InlineUndirectedEdges;
+use super::{dcel_operations, Dcel, FixedDirectedEdgeHandle, FixedVertexHandle};
+use smallvec::SmallVec;
 
 use alloc::{vec, vec::Vec};
 
@@ -100,9 +100,85 @@ where
         return Ok(T::new());
     }
 
+    let initial_center = validate_and_center(&elements)?;
+
+    let mut result = T::with_capacity(elements.len(), elements.len() * 3, elements.len() * 2);
+
+    bulk_load_validated(
+        &mut result,
+        &mut elements,
+        initial_center,
+        &mut BulkLoadScratch::default(),
+    )?;
+
+    Ok(result)
+}
+
+/// Buffers that [Triangulation::bulk_load_into] keeps from one bulk load to the next: the
+/// sweep's hull lookup tables. Hold one beside the triangulation that is loaded again and
+/// again; a default one holds nothing.
+#[derive(Debug, Default)]
+pub struct BulkLoadScratch {
+    buckets: Vec<usize>,
+    data: Vec<Node>,
+    empty: Vec<usize>,
+}
+
+/// [`bulk_load`] into an existing triangulation, keeping its allocations: the
+/// triangulation's vertex, edge and face storage, the `elements` vector (left empty) and the
+/// hull tables in `scratch`. The result is the triangulation `T::bulk_load` builds from the
+/// same `elements`.
+///
+/// If any element is invalid, an [InsertionError] is returned and `triangulation` is left
+/// unchanged.
+pub fn bulk_load_into<T>(
+    triangulation: &mut T,
+    elements: &mut Vec<T::Vertex>,
+    scratch: &mut BulkLoadScratch,
+) -> Result<(), InsertionError>
+where
+    T: Triangulation,
+{
+    if elements.is_empty() {
+        triangulation.clear();
+        triangulation.s_mut().reset_to_outer_face();
+        let hint_generator = T::HintGenerator::initialize_from_triangulation(triangulation);
+        *triangulation.hint_generator_mut() = hint_generator;
+        return Ok(());
+    }
+
+    let initial_center = validate_and_center(elements)?;
+
+    // `Triangulation::bulk_load` runs the bulk load on a `DelaunayTriangulation` with the
+    // default hint generator and then converts its DCEL. Do the same, on this
+    // triangulation's DCEL: cleared, its outer face as a new DCEL's, its capacity kept.
+    triangulation.clear();
+    let n = elements.len();
+    let mut dcel = core::mem::replace(triangulation.s_mut(), Dcel::placeholder());
+    dcel.reset_to_outer_face();
+    dcel.reserve_capacity(n, n * 3, n * 2);
+    let mut loading: DelaunayTriangulation<_, _, _, _> =
+        DelaunayTriangulation::from_parts(dcel, LastUsedVertexHintGenerator::default(), 0);
+
+    let loaded = bulk_load_validated(&mut loading, elements, initial_center, scratch);
+    elements.clear();
+
+    let (mut dcel, _, _) = loading.into_parts();
+    if loaded.is_err() {
+        dcel.reset_to_outer_face();
+    }
+    *triangulation.s_mut() = dcel;
+    let hint_generator = T::HintGenerator::initialize_from_triangulation(triangulation);
+    *triangulation.hint_generator_mut() = hint_generator;
+    loaded
+}
+
+/// Validates every element and returns their average position, the bulk load's initial
+/// center.
+fn validate_and_center<V: HasPosition>(elements: &[V]) -> Result<Point2<f64>, InsertionError> {
     let mut point_sum = Point2::<f64>::new(0.0, 0.0);
 
-    for element in &elements {
+    for element in elements {
         crate::validate_vertex(element)?;
         let position = element.position();
 
@@ -117,16 +193,27 @@ where
     // around the center. This degrades the hull-structure's lookup and insertion performance.
     // For this reason, taking the average appears to be a safer option as most vertices should be distributed around the
     // initial center.
-    let initial_center = point_sum.mul(1.0 / (elements.len() as f64));
+    Ok(point_sum.mul(1.0 / (elements.len() as f64)))
+}
 
-    let mut result = T::with_capacity(elements.len(), elements.len() * 3, elements.len() * 2);
-
+/// The bulk load of validated, non-empty `elements` into the empty `result`. `elements` is
+/// drained; the hull tables are taken from `scratch` and returned to it.
+fn bulk_load_validated<V, T>(
+    result: &mut T,
+    elements: &mut Vec<V>,
+    initial_center: Point2<f64>,
+    scratch: &mut BulkLoadScratch,
+) -> Result<(), InsertionError>
+where
+    V: HasPosition,
+    T: Triangulation<Vertex = V>,
+{
     // Sort by distance, smallest values last. This allows to pop values depending on their distance.
     elements.sort_unstable_by_key(|e| bulk_load_distance_fn(initial_center, e.position().to_f64()));
 
     let mut hull = loop {
         let Some(next) = elements.pop() else {
-            return Ok(result);
+            return Ok(());
         };
 
         result.insert(next)?;
@@ -141,24 +228,27 @@ where
             FixedVertexHandle::new(result.num_vertices() - 1),
         ];
 
-        if let Some(hull) = try_get_hull_center(&result, thee_vertices)
-            .and_then(|center| Hull::from_triangulation(&result, center))
-        {
-            hull_sanity_check(&result, &hull);
+        if let Some(hull) = try_get_hull_center(result, thee_vertices).and_then(|center| {
+            Hull::from_triangulation_with(result, center, elements.len(), scratch)
+        }) {
+            if cfg!(any(fuzzing, test)) {
+                hull_sanity_check(result, &hull);
+            }
             break hull;
         }
     };
 
     if elements.is_empty() {
-        return Ok(result);
+        hull.into_scratch(scratch);
+        return Ok(());
     }
 
-    let mut buffer = Vec::new();
+    let mut buffer = InlineUndirectedEdges::new();
     let mut skipped_elements = Vec::new();
 
     while let Some(next) = elements.pop() {
         skipped_elements.extend(single_bulk_insertion_step(
-            &mut result,
+            result,
             false,
             &mut hull,
             VertexToInsert::NewVertex(next),
@@ -167,16 +257,17 @@ where
     }
 
     if cfg!(any(fuzzing, test)) {
-        hull_sanity_check(&result, &hull);
+        hull_sanity_check(result, &hull);
     }
+    hull.into_scratch(scratch);
 
-    fix_convexity(&mut result);
+    fix_convexity(result);
 
     for skipped in skipped_elements {
         result.insert_with_hint_option_impl(skipped, None);
     }
 
-    Ok(result)
+    Ok(())
 }
 
 /// Returns the [`ConstrainedDelaunayTriangulation`].
@@ -246,7 +337,7 @@ where
         return Ok(result);
     }
 
-    let mut buffer = Vec::new();
+    let mut buffer = InlineUndirectedEdges::new();
 
     let mut skipped_vertices = HashSet::new();
     let mut skipped_edges = HashSet::new();
@@ -305,7 +396,7 @@ where
 
     let mut hull = loop {
         if let Some(hull) = try_get_hull_center(&result, last_3_vertices)
-            .and_then(|center| Hull::from_triangulation(&result, center))
+            .and_then(|center| Hull::from_triangulation(&result, center, result.num_vertices()))
         {
             break hull;
         }
@@ -532,7 +623,7 @@ fn single_bulk_insertion_step<TR, T>(
     require_convexity: bool,
     hull: &mut Hull,
     handle: VertexToInsert<TR::Vertex>,
-    buffer_for_edge_legalization: &mut Vec<FixedUndirectedEdgeHandle>,
+    buffer_for_edge_legalization: &mut InlineUndirectedEdges,
 ) -> Option<VertexToInsert<TR::Vertex>>
 where
     T: HasPosition,
@@ -697,8 +788,8 @@ fn fix_convexity<TR>(triangulation: &mut TR)
 where
     TR: Triangulation,
 {
-    let mut edges_to_validate = Vec::with_capacity(2);
-    let mut convex_edges: Vec<FixedDirectedEdgeHandle> = Vec::with_capacity(64);
+    let mut edges_to_validate = InlineUndirectedEdges::new();
+    let mut convex_edges: SmallVec<[FixedDirectedEdgeHandle; 64]> = SmallVec::new();
 
     let mut current_fixed = triangulation.outer_face().adjacent_edge().unwrap().fix();
 
@@ -810,14 +901,43 @@ pub struct Hull {
 }
 
 impl Hull {
-    pub fn from_triangulation<T>(triangulation: &T, center: Point2<f64>) -> Option<Self>
+    /// `still_to_insert` is the number of vertices the bulk load will insert after the
+    /// seed triangulation; the hull's tables are reserved for it (see [`hull_capacity`]).
+    pub fn from_triangulation<T>(
+        triangulation: &T,
+        center: Point2<f64>,
+        still_to_insert: usize,
+    ) -> Option<Self>
+    where
+        T: Triangulation,
+    {
+        Self::from_triangulation_with(
+            triangulation,
+            center,
+            still_to_insert,
+            &mut BulkLoadScratch::default(),
+        )
+    }
+
+    /// [`from_triangulation`](Self::from_triangulation) on the tables in `scratch`; they are
+    /// left there if no hull is returned, and [`into_scratch`](Self::into_scratch) returns
+    /// them.
+    fn from_triangulation_with<T>(
+        triangulation: &T,
+        center: Point2<f64>,
+        still_to_insert: usize,
+        scratch: &mut BulkLoadScratch,
+    ) -> Option<Self>
     where
         T: Triangulation,
     {
         assert!(!triangulation.all_vertices_on_line());
 
         let hull_size = triangulation.convex_hull_size();
-        let mut data = Vec::with_capacity(hull_size);
+        let capacity = hull_capacity(hull_size, still_to_insert);
+        let data = &mut scratch.data;
+        data.clear();
+        data.reserve(capacity);
 
         let mut prev_index = hull_size - 1;
 
@@ -850,11 +970,17 @@ impl Hull {
             });
             prev_index = current_index;
         }
+        let mut buckets = core::mem::take(&mut scratch.buckets);
+        buckets.clear();
+        buckets.reserve(capacity);
+        let mut empty = core::mem::take(&mut scratch.empty);
+        empty.clear();
+        empty.reserve(capacity);
         let mut result = Self {
-            buckets: Vec::new(),
+            buckets,
             center,
-            data,
-            empty: Vec::new(),
+            data: core::mem::take(data),
+            empty,
         };
 
         const INITIAL_NUMBER_OF_BUCKETS: usize = 8;
@@ -996,6 +1122,13 @@ impl Hull {
         self.adjust_bucket_size_if_necessary();
     }
 
+    /// Returns the hull's tables to `scratch` for the next bulk load.
+    fn into_scratch(self, scratch: &mut BulkLoadScratch) {
+        scratch.buckets = self.buckets;
+        scratch.data = self.data;
+        scratch.empty = self.empty;
+    }
+
     fn get_next_index(&mut self) -> usize {
         self.empty.pop().unwrap_or(self.data.len())
     }
@@ -1075,6 +1208,23 @@ impl Hull {
     }
 }
 
+/// The capacity [`Hull::from_triangulation`] reserves for the hull's nodes, its unused
+/// indices and its buckets, so that they need not grow while the bulk load inserts
+/// `still_to_insert` vertices around a seed hull of `hull_size` nodes.
+///
+/// The sweep's hull is the boundary of the vertices inserted so far, which lie within a
+/// growing radius of the center, so it holds about `sqrt(n)` nodes for `n` vertices spread
+/// over an area. The reservation is twice the smallest power of two at or above
+/// `sqrt(n)`, plus 16; a hull that outgrows it (vertices along a curve) grows as before.
+fn hull_capacity(hull_size: usize, still_to_insert: usize) -> usize {
+    let n = hull_size + still_to_insert;
+    let mut root = 1usize;
+    while root.saturating_mul(root) < n {
+        root *= 2;
+    }
+    (2 * root + 16).max(hull_size)
+}
+
 /// Returns a pseudo-angle in the 0-1 range, without expensive trigonometry functions
 ///
 /// The angle has the following shape:
@@ -1139,9 +1289,118 @@ fn hull_sanity_check(triangulation: &impl Triangulation, hull: &Hull) {
 mod test {
     use rand::{seq::SliceRandom, SeedableRng};
 
+    /// Every DCEL entry, in order: vertices, faces, edges.
+    fn same_dcel<T: Triangulation>(a: &T, b: &T) -> bool
+    where
+        T::Vertex: PartialEq,
+        T::DirectedEdge: PartialEq,
+        T::UndirectedEdge: PartialEq,
+        T::Face: PartialEq,
+    {
+        a.s().vertices == b.s().vertices && a.s().faces == b.s().faces && a.s().edges == b.s().edges
+    }
+
+    /// One kept triangulation, scratch and element vector, loaded with inputs of every
+    /// size in turn (larger, smaller, degenerate): each load equals a fresh `bulk_load`.
+    fn bulk_load_into_equals_bulk_load<T>() -> Result<(), InsertionError>
+    where
+        T: Triangulation<Vertex = Point2<f64>>,
+        T::DirectedEdge: PartialEq,
+        T::UndirectedEdge: PartialEq,
+        T::Face: PartialEq,
+    {
+        let mut inputs: Vec<Vec<Point2<f64>>> = Vec::new();
+        for (size, seed) in [
+            (1000, SEED2),
+            (10, SEED),
+            (0, SEED),
+            (300, SEED),
+            (1, SEED2),
+            (2, SEED2),
+            (3, SEED),
+            (1500, SEED),
+        ] {
+            inputs.push(random_points_with_seed(size, seed));
+        }
+        // Collinear, duplicated and grid (cocircular) points.
+        inputs.push(
+            (0..50)
+                .map(|i| Point2::new(i as f64, 2.0 * i as f64))
+                .collect(),
+        );
+        inputs.push(
+            [Point2::new(1.0, 1.0); 5]
+                .into_iter()
+                .chain(random_points_with_seed(40, SEED2))
+                .collect(),
+        );
+        inputs.push(
+            (0..400)
+                .map(|i| Point2::new((i % 20) as f64, (i / 20) as f64))
+                .collect(),
+        );
+        inputs.push(random_points_with_seed(700, SEED2));
+
+        let mut kept = T::new();
+        let mut scratch = super::BulkLoadScratch::default();
+        let mut elements = Vec::new();
+        for input in &inputs {
+            let fresh = T::bulk_load(input.clone())?;
+            elements.extend_from_slice(input);
+            kept.bulk_load_into(&mut elements, &mut scratch)?;
+            assert!(elements.is_empty());
+            assert!(same_dcel(&fresh, &kept), "{} points", input.len());
+            kept.sanity_check();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_bulk_load_into_equals_bulk_load() -> Result<(), InsertionError> {
+        bulk_load_into_equals_bulk_load::<DelaunayTriangulation<Point2<f64>>>()?;
+        bulk_load_into_equals_bulk_load::<
+            DelaunayTriangulation<Point2<f64>, (), (), (), crate::HierarchyHintGenerator<f64>>,
+        >()?;
+        bulk_load_into_equals_bulk_load::<ConstrainedDelaunayTriangulation<Point2<f64>>>()
+    }
+
+    #[test]
+    fn test_bulk_load_into_a_constrained_triangulation_drops_its_constraints(
+    ) -> Result<(), InsertionError> {
+        let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
+        let a = cdt.insert(Point2::new(0.0, 0.0))?;
+        let b = cdt.insert(Point2::new(2.0, 0.0))?;
+        cdt.insert(Point2::new(1.0, 1.0))?;
+        cdt.add_constraint(a, b);
+        assert_eq!(cdt.num_constraints(), 1);
+        let points = random_points_with_seed(100, SEED);
+        let fresh = ConstrainedDelaunayTriangulation::<Point2<f64>>::bulk_load(points.clone())?;
+        cdt.bulk_load_into(&mut points.clone(), &mut super::BulkLoadScratch::default())?;
+        assert_eq!(cdt.num_constraints(), 0);
+        assert!(same_dcel(&fresh, &cdt));
+        Ok(())
+    }
+
+    #[test]
+    fn test_bulk_load_into_an_invalid_element_leaves_the_triangulation(
+    ) -> Result<(), InsertionError> {
+        let points = random_points_with_seed(100, SEED);
+        let mut kept = DelaunayTriangulation::<Point2<f64>>::bulk_load(points.clone())?;
+        let before = DelaunayTriangulation::<Point2<f64>>::bulk_load(points)?;
+        let mut invalid = random_points_with_seed(50, SEED2);
+        invalid.push(Point2::new(f64::NAN, 0.0));
+        let n = invalid.len();
+        assert!(kept
+            .bulk_load_into(&mut invalid, &mut super::BulkLoadScratch::default())
+            .is_err());
+        assert_eq!(invalid.len(), n);
+        assert!(same_dcel(&before, &kept));
+        Ok(())
+    }
+
     use crate::delaunay_core::triangulation_ext::VertexToInsert;
     use crate::handles::FixedVertexHandle;
-    use crate::test_utilities::{random_points_with_seed, SEED2};
+    use crate::test_utilities::{random_points_with_seed, SEED, SEED2};
 
     use crate::{
         ConstrainedDelaunayTriangulation, DelaunayTriangulation, InsertionError, Point2,
@@ -1457,7 +1716,7 @@ mod test {
         triangulation.insert(Point2::new(-1.0, 1.0))?; // Angle: 0.625
         triangulation.insert(Point2::new(-1.0, -1.0))?; // Angle: 0.875
 
-        let mut hull = Hull::from_triangulation(&triangulation, Point2::new(0.0, 0.0)).unwrap();
+        let mut hull = Hull::from_triangulation(&triangulation, Point2::new(0.0, 0.0), 0).unwrap();
         super::hull_sanity_check(&triangulation, &hull);
 
         let additional_elements = [
@@ -1473,7 +1732,7 @@ mod test {
                 false,
                 &mut hull,
                 VertexToInsert::NewVertex(*element),
-                &mut Vec::new(),
+                &mut super::InlineUndirectedEdges::new(),
             )
             .is_none());
 

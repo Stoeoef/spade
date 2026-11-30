@@ -9,12 +9,26 @@ use alloc::{vec, vec::Vec};
 
 pub const OUTER_FACE_HANDLE: FixedFaceHandle<PossiblyOuterTag> = new_fixed_face_handle(0);
 
+/// Inline capacity of the small per-operation lists that a vertex removal or an edge
+/// legalization builds (a vertex's edges and faces, its border loop, a hole's new edges,
+/// the edges left to legalize). A vertex's degree is 6 on average in a Delaunay
+/// triangulation, so 16 keeps nearly every operation off the heap; a longer list spills to
+/// the heap as a `Vec` would.
+pub const INLINE_EDGES: usize = 16;
+
+/// Directed edges: a border loop or a convex hull edge strip.
+pub type InlineDirectedEdges = SmallVec<[FixedDirectedEdgeHandle; INLINE_EDGES]>;
+/// Undirected edges: the edges to remove, the new edges, the edges left to legalize.
+pub type InlineUndirectedEdges = SmallVec<[FixedUndirectedEdgeHandle; INLINE_EDGES]>;
+/// Faces a removal deletes.
+pub type InlineFaces = SmallVec<[FixedFaceHandle<InnerTag>; INLINE_EDGES]>;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IsolateVertexResult {
-    pub new_edges: Vec<FixedUndirectedEdgeHandle>,
+    pub new_edges: InlineUndirectedEdges,
     pub smallest_new_edge: FixedUndirectedEdgeHandle,
-    pub edges_to_remove: Vec<FixedUndirectedEdgeHandle>,
-    pub faces_to_remove: Vec<FixedFaceHandle<InnerTag>>,
+    pub edges_to_remove: InlineUndirectedEdges,
+    pub faces_to_remove: InlineFaces,
 }
 
 impl IsolateVertexResult {
@@ -28,15 +42,15 @@ impl IsolateVertexResult {
 /// `edge_strip` should be a vec of connected edges ordered ccw.
 pub fn disconnect_edge_strip<V, DE, UE, F>(
     dcel: &mut Dcel<V, DE, UE, F>,
-    edge_strip: Vec<FixedDirectedEdgeHandle>,
+    edge_strip: InlineDirectedEdges,
 ) -> IsolateVertexResult
 where
     DE: Default,
     UE: Default,
     F: Default,
 {
-    let mut edges_to_remove = Vec::new();
-    let mut faces_to_remove = Vec::new();
+    let mut edges_to_remove = InlineUndirectedEdges::new();
+    let mut faces_to_remove = InlineFaces::new();
 
     for edge in edge_strip {
         let edge_handle = dcel.directed_edge(edge);
@@ -56,7 +70,7 @@ where
     }
 
     IsolateVertexResult {
-        new_edges: Vec::new(),
+        new_edges: InlineUndirectedEdges::new(),
         smallest_new_edge: FixedUndirectedEdgeHandle::new(0),
         edges_to_remove,
         faces_to_remove,
@@ -67,7 +81,7 @@ where
 /// Then, the resulting hole will be re-triangulated with a triangle fan.
 pub fn isolate_vertex_and_fill_hole<V, DE, UE, F>(
     dcel: &mut Dcel<V, DE, UE, F>,
-    border_loop: Vec<FixedDirectedEdgeHandle>,
+    border_loop: InlineDirectedEdges,
     vertex_to_remove: FixedVertexHandle,
 ) -> IsolateVertexResult
 where
@@ -77,8 +91,8 @@ where
 {
     let vertex = dcel.vertex(vertex_to_remove);
 
-    let mut edges_to_remove = Vec::new();
-    let mut faces_to_remove = Vec::new();
+    let mut edges_to_remove = InlineUndirectedEdges::new();
+    let mut faces_to_remove = InlineFaces::new();
 
     for edge in vertex.out_edges() {
         edges_to_remove.push(edge.as_undirected().fix());
@@ -90,16 +104,16 @@ where
 
 pub fn remesh_edge_ring<V, DE, UE, F>(
     dcel: &mut Dcel<V, DE, UE, F>,
-    mut border_loop: Vec<FixedDirectedEdgeHandle>,
-    edges_to_remove: Vec<FixedUndirectedEdgeHandle>,
-    faces_to_remove: Vec<FixedFaceHandle<InnerTag>>,
+    mut border_loop: InlineDirectedEdges,
+    edges_to_remove: InlineUndirectedEdges,
+    faces_to_remove: InlineFaces,
 ) -> IsolateVertexResult
 where
     DE: Default,
     UE: Default,
     F: Default,
 {
-    let mut new_edges = Vec::new();
+    let mut new_edges = InlineUndirectedEdges::new();
     let smallest_new_edge = FixedUndirectedEdgeHandle::new(dcel.edges.len());
 
     // Re-mesh border loop by fanning out triangles
@@ -1168,7 +1182,7 @@ pub fn swap_remove_vertex<V, DE, UE, F>(
     if dcel.vertices.len() != vertex_handle.index() {
         // Update origin of all out edges of the swapped in vertex
         swapped_in_vertex = Some(FixedVertexHandle::new(dcel.vertices.len()));
-        let to_update: SmallVec<[_; 8]> = dcel
+        let to_update: SmallVec<[_; INLINE_EDGES]> = dcel
             .vertex(vertex_handle)
             .out_edges()
             .map(|handle| handle.fix())
@@ -1444,7 +1458,7 @@ mod test {
 
     fn get_border_loop<V, DE, UE, F>(
         vertex: VertexHandle<V, DE, UE, F>,
-    ) -> Vec<FixedDirectedEdgeHandle> {
+    ) -> super::InlineDirectedEdges {
         vertex.out_edges().rev().map(|e| e.next().fix()).collect()
     }
 

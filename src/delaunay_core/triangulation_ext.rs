@@ -1,7 +1,7 @@
 use smallvec::SmallVec;
 
 use super::dcel_operations;
-use super::dcel_operations::IsolateVertexResult;
+use super::dcel_operations::{InlineDirectedEdges, InlineUndirectedEdges, IsolateVertexResult};
 use super::handles::*;
 use super::math;
 
@@ -14,6 +14,39 @@ use crate::{HasPosition, InsertionError, PositionInTriangulation, Triangulation}
 use alloc::vec::Vec;
 
 impl<T> TriangulationExt for T where T: Triangulation {}
+
+/// The work list of [`TriangulationExt::legalize_edges_after_removal`]: a `Vec`
+/// (constraint insertion) or an inline [`InlineUndirectedEdges`] (vertex removal, bulk
+/// loading).
+pub trait EdgeStack {
+    fn pop_edge(&mut self) -> Option<FixedUndirectedEdgeHandle>;
+    fn push_edge(&mut self, edge: FixedUndirectedEdgeHandle);
+    fn contains_edge(&self, edge: &FixedUndirectedEdgeHandle) -> bool;
+}
+
+impl EdgeStack for Vec<FixedUndirectedEdgeHandle> {
+    fn pop_edge(&mut self) -> Option<FixedUndirectedEdgeHandle> {
+        self.pop()
+    }
+    fn push_edge(&mut self, edge: FixedUndirectedEdgeHandle) {
+        self.push(edge)
+    }
+    fn contains_edge(&self, edge: &FixedUndirectedEdgeHandle) -> bool {
+        self.contains(edge)
+    }
+}
+
+impl EdgeStack for InlineUndirectedEdges {
+    fn pop_edge(&mut self) -> Option<FixedUndirectedEdgeHandle> {
+        self.pop()
+    }
+    fn push_edge(&mut self, edge: FixedUndirectedEdgeHandle) {
+        self.push(edge)
+    }
+    fn contains_edge(&self, edge: &FixedUndirectedEdgeHandle) -> bool {
+        self.contains(edge)
+    }
+}
 
 #[derive(Copy, Clone, Debug, Ord, PartialOrd, Hash, Eq, PartialEq)]
 pub enum PositionWhenAllVerticesOnLine {
@@ -386,7 +419,8 @@ pub trait TriangulationExt: Triangulation {
     /// Some additional checks are performed if `fully_legalize` is `true`. This is more costly
     /// and often not required.
     fn legalize_edge(&mut self, edge: FixedDirectedEdgeHandle, fully_legalize: bool) -> bool {
-        let mut edges: SmallVec<[FixedDirectedEdgeHandle; 8]> = Default::default();
+        let mut edges: SmallVec<[FixedDirectedEdgeHandle; dcel_operations::INLINE_EDGES]> =
+            Default::default();
         edges.push(edge);
 
         let mut result = false;
@@ -665,7 +699,7 @@ pub trait TriangulationExt: Triangulation {
         }
         let vertex = self.vertex(vertex_to_remove);
 
-        let mut border_loop = Vec::with_capacity(10);
+        let mut border_loop = InlineDirectedEdges::new();
         let mut convex_hull_edge = None;
         for edge in vertex.out_edges().rev() {
             if edge.is_outer_edge() {
@@ -701,8 +735,8 @@ pub trait TriangulationExt: Triangulation {
         &mut self,
         convex_hull_out_edge: FixedDirectedEdgeHandle,
     ) -> IsolateVertexResult {
-        let mut edges_to_validate = Vec::with_capacity(10);
-        let mut convex_edges: Vec<FixedDirectedEdgeHandle> = Vec::with_capacity(10);
+        let mut edges_to_validate = InlineUndirectedEdges::new();
+        let mut convex_edges = InlineDirectedEdges::new();
 
         let loop_end = self.directed_edge(convex_hull_out_edge);
         let loop_start = loop_end.ccw().fix();
@@ -770,14 +804,15 @@ pub trait TriangulationExt: Triangulation {
     /// <https://doi.org/10.1016/j.comgeo.2010.10.001>
     ///
     /// Note that the described low degrees optimization is not yet part of this library.
-    fn legalize_edges_after_removal<F>(
+    fn legalize_edges_after_removal<S, F>(
         &mut self,
-        edges_to_validate: &mut Vec<FixedUndirectedEdgeHandle>,
+        edges_to_validate: &mut S,
         edge_must_not_be_flipped_predicate: F,
     ) where
+        S: EdgeStack,
         F: Fn(FixedUndirectedEdgeHandle) -> bool,
     {
-        while let Some(next_edge) = edges_to_validate.pop() {
+        while let Some(next_edge) = edges_to_validate.pop_edge() {
             // left----to
             //  |     ^ |
             //  |    /  |
@@ -817,8 +852,8 @@ pub trait TriangulationExt: Triangulation {
                 let e3 = edge.rev().next();
 
                 let mut push_if_not_contained = |handle| {
-                    if !edges_to_validate.contains(&handle) {
-                        edges_to_validate.push(handle);
+                    if !edges_to_validate.contains_edge(&handle) {
+                        edges_to_validate.push_edge(handle);
                     }
                 };
 

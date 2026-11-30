@@ -477,6 +477,31 @@ mod test {
         requires_serde::<DT<HierarchyHintGenerator<f64>>>();
     }
 
+    /// `clear` keeps the outer face but not the edge it was adjacent to: with fewer than two
+    /// vertices inserted afterwards, the hull is empty, as on a new triangulation (it used to
+    /// index the cleared edge list and panic).
+    #[test]
+    fn test_clear_leaves_no_edge_on_the_outer_face() -> Result<(), InsertionError> {
+        use crate::TriangulationExt;
+        for (cleared, inserted) in [(5, 0), (5, 1), (300, 0), (300, 1), (300, 2), (300, 10)] {
+            let mut d =
+                DelaunayTriangulation::<_>::bulk_load(random_points_with_seed(cleared, SEED))?;
+            d.clear();
+            let mut fresh = DelaunayTriangulation::<_>::new();
+            for p in random_points_with_seed(inserted, SEED) {
+                d.insert(p)?;
+                fresh.insert(p)?;
+            }
+            d.sanity_check();
+            assert_eq!(d.convex_hull().count(), fresh.convex_hull().count());
+            assert_eq!(
+                d.outer_face().adjacent_edge().map(|e| e.fix()),
+                fresh.outer_face().adjacent_edge().map(|e| e.fix())
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_nearest_neighbor() -> Result<(), InsertionError> {
         const SIZE: usize = 54;
