@@ -1901,6 +1901,9 @@ mod test {
         assert_eq!(cdt.num_all_faces(), 1);
         assert_eq!(cdt.num_vertices(), 0);
         assert_eq!(cdt.num_directed_edges(), 0);
+        assert!(cdt.outer_face().adjacent_edge().is_none());
+        assert_eq!(cdt.convex_hull().count(), 0);
+        cdt.cdt_sanity_check();
         Ok(())
     }
 

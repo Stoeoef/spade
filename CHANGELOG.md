@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## Unreleased
 
+### Fixed
+ - `clear()` left the outer face adjacent to an edge it had just removed: with fewer than two
+   vertices inserted afterwards, `convex_hull()` indexed the empty edge list and panicked.
+
 ### Added
  - `Triangulation::bulk_load_into` and `BulkLoadScratch`: bulk-loads into an existing
    triangulation, keeping its vertex, edge and face storage, the element vector's capacity and

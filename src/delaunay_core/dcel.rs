@@ -123,6 +123,11 @@ impl<V, DE, UE, F> Dcel<V, DE, UE, F> {
         self.vertices.clear();
         self.edges.clear();
         self.faces.truncate(1); // Keep outer face
+                                // ...but not its edge, which was just removed: a triangulation of fewer than two
+                                // vertices has no edges, and its outer face none adjacent.
+        if let Some(outer_face) = self.faces.first_mut() {
+            outer_face.adjacent_edge = None;
+        }
     }
 
     /// A DCEL with no vertices, edges or faces, not even the outer face, that allocates
@@ -137,7 +142,7 @@ impl<V, DE, UE, F> Dcel<V, DE, UE, F> {
 
     /// Empties the DCEL to what [`new`](super::dcel_operations::new) creates, a lone outer
     /// face with no adjacent edge and default data, keeping its capacity. (`clear` keeps the
-    /// outer face as it was.)
+    /// outer face's data.)
     pub(crate) fn reset_to_outer_face(&mut self)
     where
         F: Default,
