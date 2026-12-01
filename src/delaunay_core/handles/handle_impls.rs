@@ -599,6 +599,18 @@ impl<'a, V, DE, UE, F> FaceHandle<'a, InnerTag, V, DE, UE, F> {
         [e0, e1, e2]
     }
 
+    /// Returns the three faces that share an edge with this face.
+    ///
+    /// The i-th returned face lies on the other side of the i-th edge returned by
+    /// [adjacent_edges](Self::adjacent_edges), so the faces are also returned in
+    /// counterclockwise order.
+    ///
+    /// A neighbor across a convex hull edge is the outer face. Use
+    /// [FaceHandle::as_inner] to filter out the outer face if required.
+    pub fn adjacent_faces(&self) -> [FaceHandle<'a, PossiblyOuterTag, V, DE, UE, F>; 3] {
+        self.adjacent_edges().map(|edge| edge.rev().face())
+    }
+
     /// Returns an edge that is adjacent to this face.
     ///
     /// If this face has multiple adjacent edges, any of them is returned.
@@ -848,5 +860,38 @@ mod test {
             assert!(!rev.is_normalized());
             assert_eq!(rev.rev(), handle);
         }
+    }
+
+    #[test]
+    fn test_adjacent_faces() -> Result<(), crate::InsertionError> {
+        use crate::{DelaunayTriangulation, Point2, Triangulation};
+
+        // A square with a center vertex: four inner faces around the center.
+        let mut triangulation = DelaunayTriangulation::<Point2<f64>>::new();
+        for position in [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (1.0, 1.0)] {
+            triangulation.insert(Point2::new(position.0, position.1))?;
+        }
+        assert_eq!(triangulation.num_inner_faces(), 4);
+
+        for face in triangulation.inner_faces() {
+            let edges = face.adjacent_edges();
+            let neighbors = face.adjacent_faces();
+            for (edge, neighbor) in edges.iter().zip(neighbors) {
+                // Each neighbor lies across the matching edge.
+                assert_eq!(edge.rev().face(), neighbor);
+                assert_ne!(neighbor.fix(), face.fix().adjust_inner_outer());
+            }
+
+            // Every face of this triangulation has one hull edge and two inner neighbors.
+            let outer = neighbors.iter().filter(|f| f.is_outer()).count();
+            assert_eq!(outer, 1);
+            for inner in neighbors.iter().filter_map(|f| f.as_inner()) {
+                assert!(inner
+                    .adjacent_faces()
+                    .iter()
+                    .any(|f| f.fix() == face.fix().adjust_inner_outer()));
+            }
+        }
+        Ok(())
     }
 }
