@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## Unreleased
+
+### Added
+ - Implements `FaceHandle::adjacent_faces` to get the three faces that share an edge with an inner face (#74)
+
 ## [2.15.1] - 2026-03-24
 
 ### Fixed
