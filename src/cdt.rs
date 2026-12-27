@@ -872,6 +872,7 @@ where
         let mut result = Vec::new();
         let mut conflict_edges = Vec::new();
         let mut legalize_buffer = Vec::new();
+        let mut split_target = None;
         let mut iterator = LineIntersectionIterator::new_from_handles(self, from, to);
         iterator.next();
 
@@ -886,6 +887,7 @@ where
                 Intersection::EdgeOverlap(edge) => {
                     result.push(edge.fix());
                     from = edge.to().fix();
+                    continue;
                 }
                 Intersection::EdgeIntersection(mut edge) => {
                     if !edge.is_constraint_edge() {
@@ -893,11 +895,21 @@ where
                         conflict_edges.push(edge.fix());
                         continue;
                     }
-                    // Slow path. We have found a conflict which needs to be resolved.
+                    // A rounded split point may move the remaining line off an existing vertex.
+                    // Find that vertex on the original line before splitting, and keep aiming
+                    // for it across any intervening splits.
+                    let target = *split_target.get_or_insert_with(|| {
+                        iterator
+                            .find_map(|intersection| match intersection {
+                                Intersection::VertexIntersection(v) => Some(v.fix()),
+                                _ => None,
+                            })
+                            .unwrap_or(to)
+                    });
                     let [p0, p1] = edge.positions().map(|p| p.to_f64());
 
                     let from_pos = self.vertex(from).position().to_f64();
-                    let to_pos = self.vertex(to).position().to_f64();
+                    let to_pos = self.vertex(target).position().to_f64();
 
                     // Perform all intersection operations on `f64` to avoid precision issues as much as
                     // possible.
@@ -980,13 +992,6 @@ where
                     conflict_edges.clear();
 
                     from = final_vertex;
-                    // Reset the line iterator to ensure we are following the line out of the split position.
-                    // This will be slightly offset from the original line but prevent inconsistent conflict
-                    // edge detections.
-                    iterator = LineIntersectionIterator::new_from_handles(self, from, to);
-
-                    // Skip The first intersection as it will be the split vertex
-                    iterator.next();
                 }
                 Intersection::VertexIntersection(vertex) => {
                     // Fast path. Happens if no constraint edge in this conflict region needed to be split.
@@ -995,11 +1000,16 @@ where
                     let copy = core::mem::take(&mut conflict_edges);
                     let new_edge = self.resolve_conflict_region(copy, vertex);
                     result.extend(new_edge);
-                    iterator = LineIntersectionIterator::new_from_handles(self, vertex, to);
-                    iterator.next();
                     from = vertex;
                 }
             }
+
+            if split_target == Some(from) {
+                split_target = None;
+            }
+            iterator =
+                LineIntersectionIterator::new_from_handles(self, from, split_target.unwrap_or(to));
+            iterator.next(); // Skip the starting vertex.
         }
 
         for edge in &result {
@@ -2085,6 +2095,44 @@ mod test {
         check_returned_edges(&cdt, &edges, from, to);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_split_constraint_through_existing_vertex() {
+        let mut cdt = Cdt::new();
+        let points = [(6., 6.), (6., 5.), (7., 0.), (0., 0.), (7., 3.), (5., 7.)];
+        let v = points.map(|(x, y)| cdt.insert(Point2::new(x, y)).unwrap());
+        for (a, b) in [(0, 2), (1, 2), (3, 0)] {
+            cdt.add_constraint_and_split(v[a], v[b], |p| p);
+        }
+
+        // The first intersection going from v[5] to v[4] cannot be represented
+        // exactly. The constraint must still pass through v[1] in both directions.
+        for (from, to) in [(v[5], v[4]), (v[4], v[5])] {
+            let mut cdt = cdt.clone();
+            let edges = cdt.add_constraint_and_split(from, to, |p| p);
+            check_returned_edges(&cdt, &edges, from, to);
+            assert_eq!(cdt.num_vertices(), 8);
+            assert_eq!(cdt.num_constraints(), 9);
+
+            let [a, b] = [Point2::new(17. / 3., 17. / 3.), Point2::new(6.25, 4.5)]
+                .map(|p| cdt.locate_vertex(p).unwrap().fix());
+            let mut path = [v[5], a, v[1], b, v[4]];
+            if from == v[4] {
+                path.reverse();
+            }
+            assert_eq!(edges.len(), 4);
+            for (edge, target) in edges.iter().zip(&path[1..]) {
+                let edge = cdt.directed_edge(*edge);
+                assert!(edge.is_constraint_edge());
+                assert_eq!(edge.to().fix(), *target);
+            }
+
+            // Both crossed constraints are split, but the one ending at v[1] is intact.
+            for (s, t) in [(v[3], a), (a, v[0]), (v[0], b), (b, v[2]), (v[1], v[2])] {
+                assert!(cdt.exists_constraint(s, t));
+            }
+        }
     }
 
     #[test]
