@@ -1031,8 +1031,8 @@ where
         // Instead, these vertices will be handled by a slower fallback routine.
         //
         // A split position is considered to be valid if it lies either *on* the edge that was split
-        // or *within any of the neighboring faces*. We know that connecting to that new vertex won't
-        // lead to any inconsistent geometry.
+        // or *within any of the neighboring faces*, and if all faces created by the split keep their
+        // orientation. The latter can fail if the position is within a few ulps of a vertex.
         //
         // If the split position is not valid, we will *instead* use the closest vertex that is
         // either the start or end vertex of the conflict edge or one of its opposites.
@@ -1055,7 +1055,18 @@ where
             PositionInTriangulation::NoTriangulation => unreachable!(),
         };
 
-        if is_valid {
+        let keeps_orientation = [conflict_edge, conflict_edge.rev()]
+            .into_iter()
+            .all(|edge| {
+                edge.opposite_vertex().is_none_or(|opposite| {
+                    let [from, to] = edge.positions();
+                    let opposite = opposite.position();
+                    math::side_query(from, split_position, opposite).is_on_left_side()
+                        && math::side_query(split_position, to, opposite).is_on_left_side()
+                })
+            });
+
+        if is_valid && keeps_orientation {
             None
         } else {
             let split_position = split_position.to_f64();
@@ -2636,6 +2647,42 @@ mod test {
         let edges = vec![(0, 3)];
 
         prop_test_bulk_load_cdt_stable_impl(points, edges)
+    }
+
+    #[test]
+    fn test_split_three_constraints_through_one_point() {
+        let mut cdt = Cdt::new();
+        // All three segments pass through (4.6, 5.4), which has no exact f64 value.
+        for [(ax, ay), (bx, by)] in [
+            [(5., 7.), (4., 3.)],
+            [(7., 6.), (3., 5.)],
+            [(4., 5.), (7., 7.)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+            cdt.cdt_sanity_check();
+        }
+    }
+
+    #[test]
+    fn test_split_constraints_terminates() {
+        let mut cdt = Cdt::new();
+        // Adding the last segment used to never return.
+        for [(ax, ay), (bx, by)] in [
+            [(6., 0.), (1., 0.)],
+            [(5., 3.), (7., 4.)],
+            [(0., 1.), (0., 6.)],
+            [(5., 1.), (4., 5.)],
+            [(6., 0.), (3., 5.)],
+            [(4., 0.), (6., 6.)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+        }
     }
 
     fn check_returned_edges<S: crate::SpadeNum>(
