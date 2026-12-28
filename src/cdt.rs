@@ -9,7 +9,7 @@ use crate::cdt::ConflictRegionEnd::{EdgeOverlap, Existing};
 use crate::delaunay_core::dcel_operations::{
     append_unconnected_vertex, flip_cw, new_with_fixed_vertices,
 };
-use crate::delaunay_core::{bulk_load_cdt, try_bulk_load_cdt};
+use crate::delaunay_core::{bulk_load_cdt, math, try_bulk_load_cdt};
 use crate::{
     delaunay_core::Dcel, intersection_iterator::LineIntersectionIterator, PositionInTriangulation,
     SpadeNum,
@@ -901,7 +901,18 @@ where
 
                     // Perform all intersection operations on `f64` to avoid precision issues as much as
                     // possible.
-                    let line_intersection = get_edge_intersections(p0, p1, from_pos, to_pos);
+                    let mut line_intersection = get_edge_intersections(p0, p1, from_pos, to_pos);
+                    // For lines that are close to parallel, the computed intersection can be far from the
+                    // crossed edge, or not be finite at all. Use the end of the crossed edge that is closest
+                    // to the new constraint in that case.
+                    let tolerance = 1e-12 * p0.distance_2(p1);
+                    let is_on_edge = line_intersection.x.is_finite()
+                        && line_intersection.y.is_finite()
+                        && math::distance_2(p0, p1, line_intersection) <= tolerance;
+                    if !is_on_edge {
+                        let distance = |p| math::distance_2(from_pos, to_pos, p);
+                        line_intersection = if distance(p0) <= distance(p1) { p0 } else { p1 };
+                    }
                     let line_intersection = mitigate_underflow(line_intersection);
                     let new_vertex = vertex_constructor
                         .expect("The new constraint edge intersects an existing constraint edge.")(
@@ -2085,6 +2096,23 @@ mod test {
         check_returned_edges(&cdt, &edges, from, to);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_split_nearly_parallel_constraints() {
+        let mut cdt = Cdt::new();
+        // The repeated segment passes within one ulp of the vertex where it was first split.
+        for [(ax, ay), (bx, by)] in [
+            [(2., 0.), (2., 3.)],
+            [(0., 0.), (7., 3.)],
+            [(5., 7.), (6., 0.)],
+            [(0., 0.), (7., 3.)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+        }
     }
 
     #[test]
