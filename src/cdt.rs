@@ -2127,6 +2127,25 @@ mod test {
     }
 
     #[test]
+    fn test_split_constraints_terminates() {
+        let mut cdt = Cdt::new();
+        // Adding the last segment used to never return.
+        for [(ax, ay), (bx, by)] in [
+            [(6., 0.), (1., 0.)],
+            [(5., 3.), (7., 4.)],
+            [(0., 1.), (0., 6.)],
+            [(5., 1.), (4., 5.)],
+            [(6., 0.), (3., 5.)],
+            [(4., 0.), (6., 6.)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+        }
+    }
+
+    #[test]
     fn test_try_add_constraint() -> Result<(), InsertionError> {
         let mut cdt = get_cdt_for_try_add_constraint()?;
 
