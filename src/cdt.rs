@@ -1,5 +1,7 @@
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Formatter;
+use hashbrown::HashSet;
 
 use num_traits::{Float, NumCast};
 #[cfg(feature = "serde")]
@@ -9,7 +11,7 @@ use crate::cdt::ConflictRegionEnd::{EdgeOverlap, Existing};
 use crate::delaunay_core::dcel_operations::{
     append_unconnected_vertex, flip_cw, new_with_fixed_vertices,
 };
-use crate::delaunay_core::{bulk_load_cdt, try_bulk_load_cdt};
+use crate::delaunay_core::{bulk_load_cdt, math, try_bulk_load_cdt};
 use crate::{
     delaunay_core::Dcel, intersection_iterator::LineIntersectionIterator, PositionInTriangulation,
     SpadeNum,
@@ -865,222 +867,286 @@ where
 
     fn resolve_splitting_constraint_request(
         &mut self,
-        mut from: FixedVertexHandle,
+        from: FixedVertexHandle,
         to: FixedVertexHandle,
         vertex_constructor: Option<&dyn Fn(Point2<f64>) -> V>,
     ) -> Vec<FixedDirectedEdgeHandle> {
-        let mut result = Vec::new();
-        let mut conflict_edges = Vec::new();
-        let mut legalize_buffer = Vec::new();
-        let mut iterator = LineIntersectionIterator::new_from_handles(self, from, to);
-        iterator.next();
-
         // This methods adds a constraint edge between two vertices. Any existing constraint edge that would intersect
-        // is being split (or results in a panic). This can lead to a few special cases, see below for more information.
+        // is being split (or results in a panic).
         //
-        // Other than that, this method implements a "fast path" for adding a constraint edge if no existing edge is
-        // being intersected. The fast path does not need to identify the whole conflict region again as those
-        // edges are being tracked.
-        while let Some(intersection) = iterator.next() {
-            match intersection {
-                Intersection::EdgeOverlap(edge) => {
-                    result.push(edge.fix());
-                    from = edge.to().fix();
-                }
-                Intersection::EdgeIntersection(mut edge) => {
-                    if !edge.is_constraint_edge() {
-                        // No conflict. Add edge to conflict edge list for later resolution (fast path)
-                        conflict_edges.push(edge.fix());
-                        continue;
+        // It works on a stack of segments that still need to be connected. A segment is walked from its start
+        // until a constraint edge is in the way. Then a vertex is inserted at the intersection and both lines
+        // are routed through it: the crossed edge and the remaining segment are each replaced by two segments.
+        // The intersection is not always represented exactly, so those may need further splits.
+        if from == to {
+            return Vec::new();
+        }
+        // Most requests cross no constraint. They are resolved right away, without any bookkeeping.
+        let mut conflict_edges = Vec::new();
+        let mut result: Vec<FixedDirectedEdgeHandle> = Vec::new();
+        let mut reached = from;
+        while reached != to {
+            conflict_edges.clear();
+            let mut next_edge = None;
+            let mut next_vertex = None;
+            for intersection in
+                LineIntersectionIterator::new_from_handles(self, reached, to).skip(1)
+            {
+                match intersection {
+                    Intersection::EdgeOverlap(edge) => {
+                        next_edge = Some((edge.fix(), edge.to().fix()));
                     }
-                    // Slow path. We have found a conflict which needs to be resolved.
-                    let [p0, p1] = edge.positions().map(|p| p.to_f64());
-
-                    let from_pos = self.vertex(from).position().to_f64();
-                    let to_pos = self.vertex(to).position().to_f64();
-
-                    // Perform all intersection operations on `f64` to avoid precision issues as much as
-                    // possible.
-                    let line_intersection = get_edge_intersections(p0, p1, from_pos, to_pos);
-                    let line_intersection = mitigate_underflow(line_intersection);
-                    let new_vertex = vertex_constructor
-                        .expect("The new constraint edge intersects an existing constraint edge.")(
-                        line_intersection,
-                    );
-
-                    // The position might have changed slightly for f32 vertices.
-                    // Ensure to use this rounded position for all further calculations.
-                    let position = new_vertex.position();
-
-                    // Now comes the yucky part. In most cases, the split vertex is precise enough and lies
-                    // far away from any other vertex or edge. It will reside either directly on the
-                    // split edge or on one of its neighboring faces. Such a vertex can be used directly
-                    // as splitting the constraint won't create any invalid geometry (after legalizing).
-                    // Otherwise, we'll use a close alternative vertex that is known to introduce no
-                    // inconsistencies.
-                    let alternative_vertex = self.validate_split_position(edge, position);
-
-                    let final_vertex =
-                        if let Some((alternative_vertex, is_end_vertex)) = alternative_vertex {
-                            if !is_end_vertex {
-                                // An opposite vertex needs some adjustment to the set of constraint edges
-                                let is_on_same_side = edge.opposite_vertex().map(|v| v.fix())
-                                    == Some(alternative_vertex);
-                                if !is_on_same_side {
-                                    edge = edge.rev();
-                                }
-                                // This face ("(c)" marks constraint edges):
-                                //          |\
-                                //          | \
-                                // edge(c)->|  a <-- alternative vertex
-                                //          | /
-                                //          |/
-                                //
-                                // Becomes this face:
-                                //          |\
-                                //          | \<-(c)
-                                //    edge->|  a
-                                //          | /<-(c)
-                                //          |/
-
-                                let prev = edge.prev().fix();
-                                let next = edge.next().fix();
-
-                                let edge = edge.fix();
-                                self.undirected_edge_data_mut(edge.as_undirected())
-                                    .unmake_constraint_edge();
-                                self.num_constraints -= 1;
-
-                                self.make_constraint_edge(prev.as_undirected());
-                                self.make_constraint_edge(next.as_undirected());
-
-                                legalize_buffer.push(edge.as_undirected());
-                                self.legalize_edges_after_removal(&mut legalize_buffer, |_| false);
-                            }
-
-                            alternative_vertex
-                        } else {
-                            let edge = edge.fix();
-                            let new_vertex = append_unconnected_vertex(self.s_mut(), new_vertex);
-                            let [e0, e1] = self.insert_on_edge(edge, new_vertex);
-                            self.handle_legal_edge_split([e0, e1]);
-                            self.legalize_vertex(new_vertex);
-                            new_vertex
-                        };
-
-                    // Earlier versions of this code attempted to re-use the list of conflict edges for
-                    // efficiency gains. However, due to the necessary legalization, any number of conflict
-                    // edges may have been flipped and needs to be recalculated. The simplest way is to call
-                    // try_add_constraint.
-                    let previous_region = self.try_add_constraint(from, final_vertex);
-                    // Ensure that this call really added a constraint edge. There shouldn't be any constraint
-                    // edge in the way.
-                    assert!(!previous_region.is_empty() || from == final_vertex);
-                    result.extend(previous_region);
-                    conflict_edges.clear();
-
-                    from = final_vertex;
-                    // Reset the line iterator to ensure we are following the line out of the split position.
-                    // This will be slightly offset from the original line but prevent inconsistent conflict
-                    // edge detections.
-                    iterator = LineIntersectionIterator::new_from_handles(self, from, to);
-
-                    // Skip The first intersection as it will be the split vertex
-                    iterator.next();
+                    Intersection::EdgeIntersection(edge) => {
+                        if !edge.is_constraint_edge() {
+                            conflict_edges.push(edge.fix());
+                            continue;
+                        }
+                    }
+                    Intersection::VertexIntersection(vertex) => {
+                        next_vertex = Some(vertex.fix());
+                    }
                 }
-                Intersection::VertexIntersection(vertex) => {
-                    // Fast path. Happens if no constraint edge in this conflict region needed to be split.
-                    // Re-use the collected list of conflict edges.
-                    let vertex = vertex.fix();
-                    let copy = core::mem::take(&mut conflict_edges);
-                    let new_edge = self.resolve_conflict_region(copy, vertex);
-                    result.extend(new_edge);
-                    iterator = LineIntersectionIterator::new_from_handles(self, vertex, to);
-                    iterator.next();
-                    from = vertex;
-                }
+                break;
             }
-        }
 
-        for edge in &result {
+            let (edge, vertex) = if let Some(next) = next_edge {
+                next
+            } else if let Some(vertex) = next_vertex {
+                let new_edge =
+                    self.resolve_conflict_region(core::mem::take(&mut conflict_edges), vertex);
+                let edge = new_edge.unwrap_or_else(|| {
+                    self.get_edge_from_neighbors(reached, vertex)
+                        .expect("Missing constraint edge. This is a bug in spade.")
+                        .fix()
+                });
+                (edge, vertex)
+            } else {
+                // A constraint edge is in the way.
+                break;
+            };
             self.make_constraint_edge(edge.as_undirected());
+            result.push(edge);
+            reached = vertex;
         }
 
-        result
+        if reached == to {
+            return result;
+        }
+
+        let mut segments = vec![[reached, to]];
+        // The vertices of the requested constraint. Grows as its segments are split.
+        let mut path = vec![from];
+        path.extend(
+            result
+                .iter()
+                .map(|edge| self.directed_edge(*edge).to().fix()),
+        );
+        path.push(to);
+        // All vertices that were ever part of the path or of a chain. An edge can only be a step of
+        // either if both of its vertices are in here.
+        let mut connected: HashSet<FixedVertexHandle> = path.iter().copied().collect();
+
+        while let Some([start, end]) = segments.pop() {
+            // The vertices that have been connected, starting from `start`.
+            let mut chain = vec![start];
+            let mut current = start;
+
+            while current != end {
+                conflict_edges.clear();
+                let mut next_vertex = None;
+                let mut conflict = None;
+                // Skip the first intersection as it is the starting vertex
+                for intersection in
+                    LineIntersectionIterator::new_from_handles(self, current, end).skip(1)
+                {
+                    match intersection {
+                        Intersection::EdgeOverlap(edge) => {
+                            next_vertex = Some(edge.to().fix());
+                        }
+                        Intersection::EdgeIntersection(edge) => {
+                            if !edge.is_constraint_edge() {
+                                // No conflict. Add edge to conflict edge list for later resolution
+                                conflict_edges.push(edge.fix());
+                                continue;
+                            }
+                            conflict = Some(edge.fix());
+                        }
+                        Intersection::VertexIntersection(vertex) => {
+                            next_vertex = Some(vertex.fix());
+                        }
+                    }
+                    break;
+                }
+
+                if let Some(vertex) = next_vertex {
+                    // No constraint edge is in the way. Connect to the vertex right away.
+                    self.resolve_conflict_region(core::mem::take(&mut conflict_edges), vertex);
+                    let edge = self
+                        .get_edge_from_neighbors(current, vertex)
+                        .expect("Missing constraint edge. This is a bug in spade.")
+                        .fix();
+                    self.make_constraint_edge(edge.as_undirected());
+                    chain.push(vertex);
+                    connected.insert(vertex);
+                    current = vertex;
+                    continue;
+                }
+
+                let conflict = conflict.expect("Line has no end. This is a bug in spade.");
+                let edge = self.directed_edge(conflict);
+                let [a, b] = edge.vertices().map(|v| v.fix());
+                let [p0, p1] = edge.positions().map(|p| p.to_f64());
+                let from_pos = self.vertex(current).position().to_f64();
+                let to_pos = self.vertex(end).position().to_f64();
+
+                let split_position = intersection_on_edge(p0, p1, from_pos, to_pos);
+                let new_vertex = vertex_constructor
+                    .expect("The new constraint edge intersects an existing constraint edge.")(
+                    split_position,
+                );
+                // The position might have changed slightly for f32 vertices.
+                let position = new_vertex.position();
+
+                // The crossed edge is not a constraint while its replacement is being built. It must be
+                // legal before anything is inserted.
+                let is_split = |vertex| vertex != a && vertex != b;
+                // A vertex within rounding errors of the position is used instead of adding one. Without
+                // this, nearly collinear constraints can keep splitting each other in ever smaller steps.
+                let scale = [p0, p1, from_pos, to_pos]
+                    .iter()
+                    .fold(0.0f64, |max, p| max.max(p.x.abs()).max(p.y.abs()));
+                let tolerance = (1e-12 * scale) * (1e-12 * scale);
+                let opposites = [edge.opposite_vertex(), edge.rev().opposite_vertex()]
+                    .map(|v| v.map(|v| v.fix()));
+                let nearby = [a, b, current, end]
+                    .into_iter()
+                    .chain(opposites.into_iter().flatten())
+                    .find(|v| {
+                        let vertex = self.vertex(*v).position().to_f64();
+                        vertex.distance_2(position.to_f64()) <= tolerance
+                    });
+                // Splitting the crossed edge itself is enough if the new vertex can be connected to the
+                // four corners around the edge. Both halves stay constraints, so nothing has to be
+                // connected again.
+                if nearby.is_none() && self.can_split_in_place(conflict, position) {
+                    math::validate_vertex(&new_vertex)
+                        .expect("Invalid split position. This is a bug in spade.");
+                    let vertex = append_unconnected_vertex(self.s_mut(), new_vertex);
+                    let halves = self.insert_on_edge(conflict, vertex);
+                    self.handle_legal_edge_split(halves);
+                    self.legalize_vertex(vertex);
+                    self.hint_generator_mut()
+                        .notify_vertex_inserted(vertex, position);
+
+                    if connected.contains(&a) && connected.contains(&b) {
+                        replace_step(&mut path, [a, b], &[a, vertex, b]);
+                        replace_step(&mut chain, [a, b], &[a, vertex, b]);
+                    }
+                    connected.insert(vertex);
+
+                    segments.push([vertex, end]);
+                    segments.push([current, vertex]);
+                    chain.push(vertex);
+                    chain.push(end);
+                    connected.insert(end);
+                    break;
+                }
+
+                // Otherwise the position may be anywhere, also on a vertex further away.
+                let location = self.locate_with_hint(position, a);
+                let existing = match location {
+                    PositionInTriangulation::OnVertex(vertex) => Some(vertex),
+                    _ => nearby,
+                };
+                if existing.is_none_or(is_split) {
+                    self.undirected_edge_data_mut(conflict.as_undirected())
+                        .unmake_constraint_edge();
+                    self.num_constraints -= 1;
+                    let mut edges = vec![conflict.as_undirected()];
+                    self.legalize_edges_after_removal(&mut edges, |_| false);
+                }
+
+                let split_vertex = match existing {
+                    Some(vertex) => vertex,
+                    None => {
+                        // The new vertex may lie exactly on another constraint edge, which is split then.
+                        let other_edge = match location {
+                            PositionInTriangulation::OnEdge(edge)
+                                if edge.as_undirected() != conflict.as_undirected()
+                                    && self.directed_edge(edge).is_constraint_edge() =>
+                            {
+                                Some(self.directed_edge(edge).vertices().map(|v| v.fix()))
+                            }
+                            _ => None,
+                        };
+                        let vertex = self
+                            .insert_with_hint(new_vertex, a)
+                            .expect("Invalid split position. This is a bug in spade.");
+                        connected.insert(vertex);
+                        if let Some([c, d]) = other_edge {
+                            replace_step(&mut path, [c, d], &[c, vertex, d]);
+                            replace_step(&mut chain, [c, d], &[c, vertex, d]);
+                        }
+                        vertex
+                    }
+                };
+
+                connected.insert(split_vertex);
+                if is_split(split_vertex) {
+                    replace_step(&mut path, [a, b], &[a, split_vertex, b]);
+                    replace_step(&mut chain, [a, b], &[a, split_vertex, b]);
+                    segments.push([a, split_vertex]);
+                    segments.push([split_vertex, b]);
+                }
+
+                if split_vertex == current {
+                    // Only the crossed edge had to be moved.
+                    continue;
+                }
+
+                // The rest of this segment is connected later.
+                if split_vertex != end {
+                    segments.push([split_vertex, end]);
+                    segments.push([current, split_vertex]);
+                    chain.push(split_vertex);
+                } else {
+                    segments.push([current, end]);
+                }
+                chain.push(end);
+                connected.insert(end);
+                break;
+            }
+            replace_step(&mut path, [start, end], &chain);
+        }
+
+        path.windows(2)
+            .map(|step| {
+                self.get_edge_from_neighbors(step[0], step[1])
+                    .expect("Missing constraint edge. This is a bug in spade.")
+                    .fix()
+            })
+            .collect()
     }
 
-    fn validate_split_position(
+    /// Whether splitting `edge` with a vertex at `position` leaves all four new triangles counter
+    /// clockwise.
+    fn can_split_in_place(
         &self,
-        conflict_edge: DirectedEdgeHandle<V, DE, CdtEdge<UE>, F>,
-        split_position: Point2<<V as HasPosition>::Scalar>,
-    ) -> Option<(FixedVertexHandle, bool)> {
-        // Not every split vertex may lead to a conflict region that will properly contain the
-        // split vertex. This can happen as not all split positions can be represented precisely.
-        //
-        // Instead, these vertices will be handled by a slower fallback routine.
-        //
-        // A split position is considered to be valid if it lies either *on* the edge that was split
-        // or *within any of the neighboring faces*. We know that connecting to that new vertex won't
-        // lead to any inconsistent geometry.
-        //
-        // If the split position is not valid, we will *instead* use the closest vertex that is
-        // either the start or end vertex of the conflict edge or one of its opposites.
-        //
-        // Returns Some((..., `true`)) if the alternative vertex is either `conflict_edge.from` or
-        // `conflict_edge.to`. This is important as, in case an opposite vertex is chosen, the set of
-        // constraint edges needs to be adjusted slightly.
-        let is_valid = match self.locate_with_hint(split_position, conflict_edge.from().fix()) {
-            PositionInTriangulation::OnEdge(real_edge) => {
-                real_edge.as_undirected() == conflict_edge.fix().as_undirected()
-            }
-            PositionInTriangulation::OnFace(face) => {
-                let face = face.adjust_inner_outer();
-                face == conflict_edge.face().fix() || face == conflict_edge.rev().face().fix()
-            }
-            PositionInTriangulation::OutsideOfConvexHull(_) => {
-                conflict_edge.is_part_of_convex_hull()
-            }
-            PositionInTriangulation::OnVertex(_) => false,
-            PositionInTriangulation::NoTriangulation => unreachable!(),
-        };
-
-        if is_valid {
-            None
-        } else {
-            let split_position = split_position.to_f64();
-            let [d_from, d_to] = [conflict_edge.from(), conflict_edge.to()]
-                .map(|v| v.position().to_f64().distance_2(split_position));
-
-            let mut min_distance = d_from;
-            let mut min_vertex = conflict_edge.from();
-            let mut is_end_vertex = true;
-            if d_to < min_distance {
-                min_distance = d_to;
-                min_vertex = conflict_edge.to();
-            }
-
-            if let Some(opposite) = conflict_edge.opposite_vertex() {
-                let d_left = opposite.position().to_f64().distance_2(split_position);
-
-                if d_left < min_distance {
-                    min_distance = d_left;
-                    min_vertex = conflict_edge.next().to();
-
-                    is_end_vertex = false;
-                }
-            }
-
-            if let Some(opposite) = conflict_edge.rev().opposite_vertex() {
-                let d_right = opposite.position().to_f64().distance_2(split_position);
-
-                if d_right < min_distance {
-                    min_vertex = conflict_edge.rev().next().to();
-                    is_end_vertex = false;
-                }
-            }
-
-            Some((min_vertex.fix(), is_end_vertex))
+        edge: FixedDirectedEdgeHandle,
+        position: Point2<<V as HasPosition>::Scalar>,
+    ) -> bool {
+        let edge = self.directed_edge(edge);
+        if edge.is_outer_edge() || edge.rev().is_outer_edge() {
+            return false;
         }
+        [
+            edge.next(),
+            edge.prev(),
+            edge.rev().next(),
+            edge.rev().prev(),
+        ]
+        .iter()
+        .all(|side| side.side_query(position).is_on_left_side())
     }
 
     fn resolve_conflict_groups(
@@ -1282,6 +1348,55 @@ impl core::fmt::Debug for InitialConflictRegion {
             .field("group_end", &self.group_end)
             .finish()
     }
+}
+
+/// Replaces every step between the two vertices of `step` with `chain`, which leads from the first
+/// to the second vertex.
+fn replace_step(
+    path: &mut Vec<FixedVertexHandle>,
+    step: [FixedVertexHandle; 2],
+    chain: &[FixedVertexHandle],
+) {
+    let inner = &chain[1..chain.len() - 1];
+    if inner.is_empty() {
+        return;
+    }
+    // A path passes a step only once, and usually one close to its end.
+    for i in (1..path.len()).rev() {
+        if [path[i - 1], path[i]] == step {
+            path.splice(i..i, inner.iter().copied());
+            return;
+        } else if [path[i], path[i - 1]] == step {
+            path.splice(i..i, inner.iter().rev().copied());
+            return;
+        }
+    }
+}
+
+/// The intersection of a constraint edge `p0 -> p1` with the line `from -> to`.
+///
+/// Lines that are close to parallel have no precisely computable intersection. The end point of either
+/// line that is closest to both is returned in that case, so neither line is moved more than needed.
+fn intersection_on_edge(
+    p0: Point2<f64>,
+    p1: Point2<f64>,
+    from: Point2<f64>,
+    to: Point2<f64>,
+) -> Point2<f64> {
+    // The larger of the squared distances to both lines.
+    let error = |p| {
+        let [d0, d1]: [f64; 2] = [math::distance_2(p0, p1, p), math::distance_2(from, to, p)];
+        d0.max(d1)
+    };
+    let intersection = get_edge_intersections(p0, p1, from, to);
+    let tolerance = 1e-20 * p0.distance_2(p1).min(from.distance_2(to));
+    if intersection.x.is_finite() && intersection.y.is_finite() && error(intersection) <= tolerance
+    {
+        return mitigate_underflow(intersection);
+    }
+    [p1, from, to]
+        .into_iter()
+        .fold(p0, |best, p| if error(p) < error(best) { p } else { best })
 }
 
 pub fn get_edge_intersections<S: SpadeNum + Float>(
@@ -2085,6 +2200,138 @@ mod test {
         check_returned_edges(&cdt, &edges, from, to);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_split_three_constraints_through_one_point() {
+        let mut cdt = Cdt::new();
+        // All three segments pass through (4.6, 5.4), which has no exact f64 value.
+        for [(ax, ay), (bx, by)] in [
+            [(5., 7.), (4., 3.)],
+            [(7., 6.), (3., 5.)],
+            [(4., 5.), (7., 7.)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+            cdt.cdt_sanity_check();
+        }
+    }
+
+    #[test]
+    fn test_split_nearly_parallel_constraints() {
+        let mut cdt = Cdt::new();
+        // The repeated segment passes within one ulp of the vertex where it was first split.
+        for [(ax, ay), (bx, by)] in [
+            [(2., 0.), (2., 3.)],
+            [(0., 0.), (7., 3.)],
+            [(5., 7.), (6., 0.)],
+            [(0., 0.), (7., 3.)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+        }
+    }
+
+    #[test]
+    fn test_split_nearly_collinear_constraints() {
+        let mut cdt = Cdt::new();
+        // The first and third segment lie on the same line, except for rounding.
+        for [(ax, ay), (bx, by)] in [
+            [(0.052, 0.039), (0.026, 0.065)],
+            [(0.091, 0.078), (0.065, 0.026)],
+            [(0.065, 0.026), (0.039, 0.052)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+            for edge in edges {
+                // All three segments end on or cross the others without leaving their own line.
+                let end = cdt.directed_edge(edge).to().position();
+                let line = (bx - ax) * (end.y - ay) - (by - ay) * (end.x - ax);
+                assert_abs_diff_eq!(line, 0.0, epsilon = 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_constraint_returns_a_connected_path() {
+        // Both inputs used to return edges that did not connect the two end points.
+        let inputs: [&[[(f64, f64); 2]]; 2] = [
+            &[
+                [(2., 3.), (6., 1.)],
+                [(2., 2.), (4., 4.)],
+                [(3., 4.), (4., 2.)],
+                [(1., 5.), (6., 0.)],
+            ],
+            &[
+                [(1., 3.), (3., 1.)],
+                [(2., 3.), (0., 2.)],
+                [(2., 2.), (3., 1.)],
+                [(3., 3.), (1., 0.)],
+                [(1., 1.), (2., 2.)],
+            ],
+        ];
+
+        for segments in inputs {
+            let mut cdt = Cdt::new();
+            for &[(ax, ay), (bx, by)] in segments {
+                let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+                let b = cdt.insert(Point2::new(bx, by)).unwrap();
+                let edges = cdt.add_constraint_and_split(a, b, |p| p);
+                cdt.cdt_sanity_check();
+                let mut end = a;
+                for edge in edges {
+                    let edge = cdt.directed_edge(edge);
+                    assert!(edge.is_constraint_edge());
+                    assert_eq!(edge.from().fix(), end);
+                    end = edge.to().fix();
+                }
+                assert_eq!(end, b);
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_constraints_stay_on_their_line() {
+        // Splitting any of these used to move one of the constraints over to a distant vertex.
+        let inputs: [&[[(f64, f64); 2]]; 2] = [
+            &[
+                [(0.078, 0.026), (0.013, 0.091)],
+                [(0.052, 0.052), (0.065, 0.039)],
+            ],
+            &[
+                [(0.052, 0.039), (0.026, 0.065)],
+                [(0.091, 0.078), (0.065, 0.026)],
+                [(0.013, 0.065), (0.091, 0.0)],
+            ],
+        ];
+
+        for segments in inputs {
+            let mut cdt = Cdt::new();
+            for &[(ax, ay), (bx, by)] in segments {
+                let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+                let b = cdt.insert(Point2::new(bx, by)).unwrap();
+                let edges = cdt.add_constraint_and_split(a, b, |p| p);
+                cdt.cdt_sanity_check();
+                for edge in edges {
+                    let position = cdt.directed_edge(edge).to().position();
+                    let distance = crate::delaunay_core::math::distance_2(
+                        Point2::new(ax, ay),
+                        Point2::new(bx, by),
+                        position,
+                    );
+                    assert!(
+                        distance.sqrt() < 1e-12,
+                        "{position:?} is off the constraint"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
