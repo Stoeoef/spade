@@ -5,12 +5,6 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
-## [Unreleased]
-
-### Fixed
- - Fixes a "Failed to locate position" panic in `ConstrainedDelaunayTriangulation::add_constraint_and_split`
-   for nearly parallel constraints
-
 ## [2.15.1] - 2026-03-24
 
 ### Fixed
