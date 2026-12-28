@@ -1,13 +1,16 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Formatter;
+use hashbrown::HashSet;
 
 use num_traits::{Float, NumCast};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 use crate::cdt::ConflictRegionEnd::{EdgeOverlap, Existing};
-use crate::delaunay_core::dcel_operations::{flip_cw, new_with_fixed_vertices};
+use crate::delaunay_core::dcel_operations::{
+    append_unconnected_vertex, flip_cw, new_with_fixed_vertices,
+};
 use crate::delaunay_core::{bulk_load_cdt, math, try_bulk_load_cdt};
 use crate::{
     delaunay_core::Dcel, intersection_iterator::LineIntersectionIterator, PositionInTriangulation,
@@ -878,10 +881,70 @@ where
         if from == to {
             return Vec::new();
         }
-        let mut segments = vec![[from, to]];
-        // The vertices of the requested constraint. Grows as its segments are split.
-        let mut path = vec![from, to];
+        // Most requests cross no constraint. They are resolved right away, without any bookkeeping.
         let mut conflict_edges = Vec::new();
+        let mut result: Vec<FixedDirectedEdgeHandle> = Vec::new();
+        let mut reached = from;
+        while reached != to {
+            conflict_edges.clear();
+            let mut next_edge = None;
+            let mut next_vertex = None;
+            for intersection in
+                LineIntersectionIterator::new_from_handles(self, reached, to).skip(1)
+            {
+                match intersection {
+                    Intersection::EdgeOverlap(edge) => {
+                        next_edge = Some((edge.fix(), edge.to().fix()));
+                    }
+                    Intersection::EdgeIntersection(edge) => {
+                        if !edge.is_constraint_edge() {
+                            conflict_edges.push(edge.fix());
+                            continue;
+                        }
+                    }
+                    Intersection::VertexIntersection(vertex) => {
+                        next_vertex = Some(vertex.fix());
+                    }
+                }
+                break;
+            }
+
+            let (edge, vertex) = if let Some(next) = next_edge {
+                next
+            } else if let Some(vertex) = next_vertex {
+                let new_edge =
+                    self.resolve_conflict_region(core::mem::take(&mut conflict_edges), vertex);
+                let edge = new_edge.unwrap_or_else(|| {
+                    self.get_edge_from_neighbors(reached, vertex)
+                        .expect("Missing constraint edge. This is a bug in spade.")
+                        .fix()
+                });
+                (edge, vertex)
+            } else {
+                // A constraint edge is in the way.
+                break;
+            };
+            self.make_constraint_edge(edge.as_undirected());
+            result.push(edge);
+            reached = vertex;
+        }
+
+        if reached == to {
+            return result;
+        }
+
+        let mut segments = vec![[reached, to]];
+        // The vertices of the requested constraint. Grows as its segments are split.
+        let mut path = vec![from];
+        path.extend(
+            result
+                .iter()
+                .map(|edge| self.directed_edge(*edge).to().fix()),
+        );
+        path.push(to);
+        // All vertices that were ever part of the path or of a chain. An edge can only be a step of
+        // either if both of its vertices are in here.
+        let mut connected: HashSet<FixedVertexHandle> = path.iter().copied().collect();
 
         while let Some([start, end]) = segments.pop() {
             // The vertices that have been connected, starting from `start`.
@@ -924,6 +987,7 @@ where
                         .fix();
                     self.make_constraint_edge(edge.as_undirected());
                     chain.push(vertex);
+                    connected.insert(vertex);
                     current = vertex;
                     continue;
                 }
@@ -954,15 +1018,46 @@ where
                 let tolerance = (1e-12 * scale) * (1e-12 * scale);
                 let opposites = [edge.opposite_vertex(), edge.rev().opposite_vertex()]
                     .map(|v| v.map(|v| v.fix()));
-                let existing = self.locate_vertex(position).map(|v| v.fix()).or_else(|| {
-                    [a, b, current, end]
-                        .into_iter()
-                        .chain(opposites.into_iter().flatten())
-                        .find(|v| {
-                            let vertex = self.vertex(*v).position().to_f64();
-                            vertex.distance_2(position.to_f64()) <= tolerance
-                        })
-                });
+                let nearby = [a, b, current, end]
+                    .into_iter()
+                    .chain(opposites.into_iter().flatten())
+                    .find(|v| {
+                        let vertex = self.vertex(*v).position().to_f64();
+                        vertex.distance_2(position.to_f64()) <= tolerance
+                    });
+                // Splitting the crossed edge itself is enough if the new vertex can be connected to the
+                // four corners around the edge. Both halves stay constraints, so nothing has to be
+                // connected again.
+                if nearby.is_none() && self.can_split_in_place(conflict, position) {
+                    math::validate_vertex(&new_vertex)
+                        .expect("Invalid split position. This is a bug in spade.");
+                    let vertex = append_unconnected_vertex(self.s_mut(), new_vertex);
+                    let halves = self.insert_on_edge(conflict, vertex);
+                    self.handle_legal_edge_split(halves);
+                    self.legalize_vertex(vertex);
+                    self.hint_generator_mut()
+                        .notify_vertex_inserted(vertex, position);
+
+                    if connected.contains(&a) && connected.contains(&b) {
+                        replace_step(&mut path, [a, b], &[a, vertex, b]);
+                        replace_step(&mut chain, [a, b], &[a, vertex, b]);
+                    }
+                    connected.insert(vertex);
+
+                    segments.push([vertex, end]);
+                    segments.push([current, vertex]);
+                    chain.push(vertex);
+                    chain.push(end);
+                    connected.insert(end);
+                    break;
+                }
+
+                // Otherwise the position may be anywhere, also on a vertex further away.
+                let location = self.locate_with_hint(position, a);
+                let existing = match location {
+                    PositionInTriangulation::OnVertex(vertex) => Some(vertex),
+                    _ => nearby,
+                };
                 if existing.is_none_or(is_split) {
                     self.undirected_edge_data_mut(conflict.as_undirected())
                         .unmake_constraint_edge();
@@ -975,17 +1070,19 @@ where
                     Some(vertex) => vertex,
                     None => {
                         // The new vertex may lie exactly on another constraint edge, which is split then.
-                        let other_edge = match self.locate(position) {
+                        let other_edge = match location {
                             PositionInTriangulation::OnEdge(edge)
-                                if self.directed_edge(edge).is_constraint_edge() =>
+                                if edge.as_undirected() != conflict.as_undirected()
+                                    && self.directed_edge(edge).is_constraint_edge() =>
                             {
                                 Some(self.directed_edge(edge).vertices().map(|v| v.fix()))
                             }
                             _ => None,
                         };
                         let vertex = self
-                            .insert(new_vertex)
+                            .insert_with_hint(new_vertex, a)
                             .expect("Invalid split position. This is a bug in spade.");
+                        connected.insert(vertex);
                         if let Some([c, d]) = other_edge {
                             replace_step(&mut path, [c, d], &[c, vertex, d]);
                             replace_step(&mut chain, [c, d], &[c, vertex, d]);
@@ -994,6 +1091,7 @@ where
                     }
                 };
 
+                connected.insert(split_vertex);
                 if is_split(split_vertex) {
                     replace_step(&mut path, [a, b], &[a, split_vertex, b]);
                     replace_step(&mut chain, [a, b], &[a, split_vertex, b]);
@@ -1015,6 +1113,7 @@ where
                     segments.push([current, end]);
                 }
                 chain.push(end);
+                connected.insert(end);
                 break;
             }
             replace_step(&mut path, [start, end], &chain);
@@ -1027,6 +1126,27 @@ where
                     .fix()
             })
             .collect()
+    }
+
+    /// Whether splitting `edge` with a vertex at `position` leaves all four new triangles counter
+    /// clockwise.
+    fn can_split_in_place(
+        &self,
+        edge: FixedDirectedEdgeHandle,
+        position: Point2<<V as HasPosition>::Scalar>,
+    ) -> bool {
+        let edge = self.directed_edge(edge);
+        if edge.is_outer_edge() || edge.rev().is_outer_edge() {
+            return false;
+        }
+        [
+            edge.next(),
+            edge.prev(),
+            edge.rev().next(),
+            edge.rev().prev(),
+        ]
+        .iter()
+        .all(|side| side.side_query(position).is_on_left_side())
     }
 
     fn resolve_conflict_groups(
@@ -1238,16 +1358,18 @@ fn replace_step(
     chain: &[FixedVertexHandle],
 ) {
     let inner = &chain[1..chain.len() - 1];
-    let mut i = 1;
-    while i < path.len() {
+    if inner.is_empty() {
+        return;
+    }
+    // A path passes a step only once, and usually one close to its end.
+    for i in (1..path.len()).rev() {
         if [path[i - 1], path[i]] == step {
             path.splice(i..i, inner.iter().copied());
-            i += inner.len();
+            return;
         } else if [path[i], path[i - 1]] == step {
             path.splice(i..i, inner.iter().rev().copied());
-            i += inner.len();
+            return;
         }
-        i += 1;
     }
 }
 
