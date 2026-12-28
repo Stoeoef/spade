@@ -873,14 +873,74 @@ where
         // This methods adds a constraint edge between two vertices. Any existing constraint edge that would intersect
         // is being split (or results in a panic).
         //
+        // Most requests cross no constraint. They are resolved right away, without any bookkeeping.
+        let mut conflict_edges = Vec::new();
+        let mut result: Vec<FixedDirectedEdgeHandle> = Vec::new();
+        while from != to {
+            conflict_edges.clear();
+            let mut next_edge = None;
+            let mut next_vertex = None;
+            for intersection in LineIntersectionIterator::new_from_handles(self, from, to).skip(1) {
+                match intersection {
+                    Intersection::EdgeOverlap(edge) => {
+                        next_edge = Some((edge.fix(), edge.to().fix()));
+                    }
+                    Intersection::EdgeIntersection(edge) => {
+                        if !edge.is_constraint_edge() {
+                            conflict_edges.push(edge.fix());
+                            continue;
+                        }
+                    }
+                    Intersection::VertexIntersection(vertex) => {
+                        next_vertex = Some(vertex.fix());
+                    }
+                }
+                break;
+            }
+
+            let (edge, vertex) = if let Some(next) = next_edge {
+                next
+            } else if let Some(vertex) = next_vertex {
+                let new_edge =
+                    self.resolve_conflict_region(core::mem::take(&mut conflict_edges), vertex);
+                let edge = new_edge.unwrap_or_else(|| {
+                    self.get_edge_from_neighbors(from, vertex)
+                        .expect("Missing constraint edge. This is a bug in spade.")
+                        .fix()
+                });
+                (edge, vertex)
+            } else {
+                // A constraint edge is in the way.
+                break;
+            };
+            self.make_constraint_edge(edge.as_undirected());
+            result.push(edge);
+            from = vertex;
+        }
+
+        if from == to {
+            return result;
+        }
+
         // The constraint is built by walking from `from` towards a target vertex, one step at a time. A split
         // vertex is not always represented exactly, so the line towards it may cross constraint edges that the
         // original line did not cross. For that reason a split vertex is not connected right away. Instead, it
         // becomes the next target and is approached like any other vertex, splitting whatever is in the way.
         let mut targets = vec![to];
         // The vertices of the constraint built so far. All edges between them are constraint edges.
-        let mut path = vec![from];
-        let mut conflict_edges = Vec::new();
+        let mut path: Vec<_> = result
+            .first()
+            .map(|edge| self.directed_edge(*edge).from().fix())
+            .into_iter()
+            .chain(
+                result
+                    .iter()
+                    .map(|edge| self.directed_edge(*edge).to().fix()),
+            )
+            .collect();
+        if path.is_empty() {
+            path.push(from);
+        }
         let mut legalize_buffer = Vec::new();
 
         while let Some(&target) = targets.last() {
@@ -1027,14 +1087,13 @@ where
 
             if is_split {
                 // The crossed edge may be part of the path, which must follow it.
-                let mut i = 1;
-                while i < path.len() {
+                // It is passed only once, and usually close to the end.
+                for i in (1..path.len()).rev() {
                     let step = [path[i - 1], path[i]];
                     if step == [end0, end1] || step == [end1, end0] {
                         path.insert(i, split_vertex);
-                        i += 1;
+                        break;
                     }
-                    i += 1;
                 }
             }
 
@@ -1072,6 +1131,22 @@ where
         // Returns Some((..., `true`)) if the alternative vertex is either `conflict_edge.from` or
         // `conflict_edge.to`. This is important as, in case an opposite vertex is chosen, the set of
         // constraint edges needs to be adjusted slightly.
+        // The usual case, without locating the position: strictly inside the four corners around the
+        // edge. Such a position is on the edge or on a neighboring face and keeps all orientations.
+        if !conflict_edge.is_outer_edge()
+            && !conflict_edge.rev().is_outer_edge()
+            && [
+                conflict_edge.next(),
+                conflict_edge.prev(),
+                conflict_edge.rev().next(),
+                conflict_edge.rev().prev(),
+            ]
+            .iter()
+            .all(|side| side.side_query(split_position).is_on_left_side())
+        {
+            return None;
+        }
+
         let is_valid = match self.locate_with_hint(split_position, conflict_edge.from().fix()) {
             PositionInTriangulation::OnEdge(real_edge) => {
                 real_edge.as_undirected() == conflict_edge.fix().as_undirected()
