@@ -2099,23 +2099,6 @@ mod test {
     }
 
     #[test]
-    fn test_split_three_constraints_through_one_point() {
-        let mut cdt = Cdt::new();
-        // All three segments pass through (4.6, 5.4), which has no exact f64 value.
-        for [(ax, ay), (bx, by)] in [
-            [(5., 7.), (4., 3.)],
-            [(7., 6.), (3., 5.)],
-            [(4., 5.), (7., 7.)],
-        ] {
-            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
-            let b = cdt.insert(Point2::new(bx, by)).unwrap();
-            let edges = cdt.add_constraint_and_split(a, b, |p| p);
-            check_returned_edges(&cdt, &edges, a, b);
-            cdt.cdt_sanity_check();
-        }
-    }
-
-    #[test]
     fn test_try_add_constraint() -> Result<(), InsertionError> {
         let mut cdt = get_cdt_for_try_add_constraint()?;
 
@@ -2636,6 +2619,23 @@ mod test {
         let edges = vec![(0, 3)];
 
         prop_test_bulk_load_cdt_stable_impl(points, edges)
+    }
+
+    #[test]
+    fn test_split_three_constraints_through_one_point() {
+        let mut cdt = Cdt::new();
+        // All three segments pass through (4.6, 5.4), which has no exact f64 value.
+        for [(ax, ay), (bx, by)] in [
+            [(5., 7.), (4., 3.)],
+            [(7., 6.), (3., 5.)],
+            [(4., 5.), (7., 7.)],
+        ] {
+            let a = cdt.insert(Point2::new(ax, ay)).unwrap();
+            let b = cdt.insert(Point2::new(bx, by)).unwrap();
+            let edges = cdt.add_constraint_and_split(a, b, |p| p);
+            check_returned_edges(&cdt, &edges, a, b);
+            cdt.cdt_sanity_check();
+        }
     }
 
     fn check_returned_edges<S: crate::SpadeNum>(
