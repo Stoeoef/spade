@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
  - Fixes panics, incomplete results and endless loops in
    `ConstrainedDelaunayTriangulation::add_constraint_and_split` when split positions are not represented exactly
    (#152)
+ - `ConstrainedDelaunayTriangulation::add_constraint_and_split` no longer moves constraints to distant
+   vertices
 
 ## [2.15.1] - 2026-03-24
 
