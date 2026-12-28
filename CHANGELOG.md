@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+ - Fixes panics, incomplete results and endless loops in
+   `ConstrainedDelaunayTriangulation::add_constraint_and_split` when split positions are not represented exactly
+   (#152)
+
 ## [2.15.1] - 2026-03-24
 
 ### Fixed
